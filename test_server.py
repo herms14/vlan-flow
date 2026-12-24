@@ -1,9 +1,13 @@
 import json
+import socket
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from server import ConfigError, NetworkMap, Store, classify, load_config, parse_event, public_config, summary
+from server import (ConfigError, NetworkMap, Store, classify, http_handler, load_config, parse_event, public_config,
+                    summary)
 
 NETWORKS = NetworkMap([
     {'id': 1, 'subnet': '192.168.0.0/24'},
@@ -167,6 +171,101 @@ class ConfigTests(unittest.TestCase):
                 self.assertIn(message, str(caught.exception))
             with self.assertRaises(ConfigError):
                 load_config(Path(folder) / 'missing.json')
+
+
+class HttpTests(unittest.TestCase):
+    TRACE = '/api/trace?src=192.168.10.10&dst=10.20.1.16&port=8787&proto=TCP'
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        s = store(folder.name)
+        s.ingest(ALLOW, GATEWAY)
+        config = load_config(Path(__file__).with_name('config.example.json'))
+        self.client_config = json.dumps(public_config(config)).encode()
+        hosts = set()
+        server = ThreadingHTTPServer(('127.0.0.1', 0), http_handler(s, self.client_config, hosts, False))
+        self.addCleanup(server.server_close)
+        self.address = server.server_address
+        self.host = f'127.0.0.1:{server.server_port}'
+        hosts.add(self.host)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+    def request(self, method, path, host=None):
+        """Status, header lines (without Date) and every byte after them. HTTP clients hide a HEAD body."""
+        with socket.create_connection(self.address, timeout=10) as connection:
+            connection.sendall(f'{method} {path} HTTP/1.1\r\nHost: {host or self.host}\r\n'
+                               'Connection: close\r\n\r\n'.encode())
+            raw = b''.join(iter(lambda: connection.recv(65536), b''))
+        head, separator, body = raw.partition(b'\r\n\r\n')
+        self.assertTrue(separator, raw)
+        status, *headers = head.decode('latin-1').split('\r\n')
+        return int(status.split()[1]), [h for h in headers if not h.startswith('Date:')], body
+
+    def assert_head_matches_get(self, path, status, host=None):
+        get_status, get_headers, get_body = self.request('GET', path, host)
+        head_status, head_headers, head_body = self.request('HEAD', path, host)
+        self.assertEqual((get_status, head_status), (status, status))
+        self.assertEqual(head_headers, get_headers)
+        self.assertEqual(head_body, b'')
+        self.assertTrue(get_body)
+        self.assertIn(f'Content-Length: {len(get_body)}', get_headers)
+        return get_headers, get_body
+
+    def test_head_healthz(self):
+        status, headers, body = self.request('HEAD', '/healthz')
+        self.assertEqual((status, body), (200, b''))
+        self.assertIn('Content-Type: text/plain', headers)
+        self.assertIn('Content-Length: 3', headers)
+
+    def test_head_matches_get(self):
+        for path in ('/', '/app.js', '/style.css', '/healthz', '/api/config', '/api/state', self.TRACE):
+            with self.subTest(path):
+                self.assert_head_matches_get(path, 200)
+
+    def test_head_errors_match_get(self):
+        for path, status in (('/missing', 404), ('/api/state?minutes=abc', 400),
+                             ('/api/trace?src=bad&dst=10.20.1.16&port=8787', 400)):
+            with self.subTest(path):
+                self.assert_head_matches_get(path, status)
+
+    def test_head_applies_allowed_hosts(self):
+        for path in ('/healthz', '/'):
+            with self.subTest(path):
+                _, body = self.assert_head_matches_get(path, 403, 'evil.example')
+                self.assertIn(b'"evil.example"', body)
+                self.assertIn(b'"allowed_hosts"', body)
+
+    def test_get_responses_unchanged(self):
+        folder = Path(__file__).parent
+        policy = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                  "frame-ancestors 'none'; base-uri 'none'")
+        cases = {
+            '/healthz': ('text/plain', b'ok\n'),
+            '/': ('text/html; charset=utf-8', (folder / 'dashboard.html').read_bytes()),
+            '/app.js': ('text/javascript', (folder / 'app.js').read_bytes()),
+            '/style.css': ('text/css', (folder / 'style.css').read_bytes()),
+            '/api/config': ('application/json', self.client_config),
+            '/api/state': ('application/json', None),
+            self.TRACE: ('application/json', None),
+        }
+        for path, (mime, expected) in cases.items():
+            with self.subTest(path):
+                status, headers, body = self.request('GET', path)
+                self.assertEqual(status, 200)
+                for header in (f'Content-Type: {mime}', 'Cache-Control: no-store',
+                               'X-Content-Type-Options: nosniff', f'Content-Security-Policy: {policy}'):
+                    self.assertIn(header, headers)
+                if expected is not None:
+                    self.assertEqual(body, expected)
+        self.assertEqual(json.loads(self.request('GET', '/api/state')[2])['total'], 1)
+        self.assertEqual(json.loads(self.request('GET', self.TRACE)[2])['verdict'], 'allow')
+
+    def test_other_methods_unsupported(self):
+        for method in ('POST', 'OPTIONS'):
+            with self.subTest(method):
+                self.assertEqual(self.request(method, '/healthz')[0], 501)
 
 
 if __name__ == '__main__':

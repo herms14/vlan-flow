@@ -359,29 +359,8 @@ def public_config(config):
     return {k: config[k] for k in ('title', 'site_name', 'timezone', 'networks', 'sender_labels')}
 
 
-def run(args):
-    config = load_config(args.config)
-    if args.senders:
-        config['senders'] = [s.strip() for s in args.senders.split(',') if s.strip()]
-    networks = NetworkMap(config['networks'])
-    args.db.parent.mkdir(parents=True, exist_ok=True)
-    store = Store(args.db, config['senders'], networks, config['retention_days'], config['max_events'])
-    client_config = json.dumps(public_config(config)).encode()
-
-    class UDP(socketserver.BaseRequestHandler):
-        def handle(self):
-            try:
-                store.ingest(self.request[0].decode('utf-8', 'replace'), self.client_address[0])
-            except Exception:
-                with store.lock:
-                    store.health['errors'] += 1
-
-    receiver = socketserver.UDPServer((args.syslog_bind, args.syslog_port), UDP)
-    receiver.max_packet_size = 65535
-    hosts = set(config['allowed_hosts'])
-    any_host = '*' in hosts
-    hosts.update({f'127.0.0.1:{args.port}', f'localhost:{args.port}', f'{args.http_bind}:{args.port}'})
-
+def http_handler(store, client_config, hosts, any_host):
+    """Build the dashboard request handler class; run() and the tests both serve it."""
     class HTTP(BaseHTTPRequestHandler):
         def do_GET(self):
             # Host allowlist guards against DNS rebinding; "*" in allowed_hosts turns it off.
@@ -393,7 +372,8 @@ def run(args):
                 self.send_header('Content-Type', 'text/plain; charset=utf-8')
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                if self.command != 'HEAD':
+                    self.wfile.write(body)
                 return
             target = urlparse(self.path)
             if target.path == '/healthz':
@@ -429,12 +409,41 @@ def run(args):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != 'HEAD':
+                self.wfile.write(body)
+
+        do_HEAD = do_GET  # Same checks, status and headers; do_GET skips the body.
 
         def log_message(self, *unused):
             pass
 
-    http = ThreadingHTTPServer((args.http_bind, args.port), HTTP)
+    return HTTP
+
+
+def run(args):
+    config = load_config(args.config)
+    if args.senders:
+        config['senders'] = [s.strip() for s in args.senders.split(',') if s.strip()]
+    networks = NetworkMap(config['networks'])
+    args.db.parent.mkdir(parents=True, exist_ok=True)
+    store = Store(args.db, config['senders'], networks, config['retention_days'], config['max_events'])
+    client_config = json.dumps(public_config(config)).encode()
+
+    class UDP(socketserver.BaseRequestHandler):
+        def handle(self):
+            try:
+                store.ingest(self.request[0].decode('utf-8', 'replace'), self.client_address[0])
+            except Exception:
+                with store.lock:
+                    store.health['errors'] += 1
+
+    receiver = socketserver.UDPServer((args.syslog_bind, args.syslog_port), UDP)
+    receiver.max_packet_size = 65535
+    hosts = set(config['allowed_hosts'])
+    any_host = '*' in hosts
+    hosts.update({f'127.0.0.1:{args.port}', f'localhost:{args.port}', f'{args.http_bind}:{args.port}'})
+
+    http = ThreadingHTTPServer((args.http_bind, args.port), http_handler(store, client_config, hosts, any_host))
     threading.Thread(target=receiver.serve_forever, daemon=True).start()
     print(f'VLAN Flow: dashboard http://{args.http_bind}:{args.port} · syslog UDP {args.syslog_bind}:{args.syslog_port} · '
           f'{len(config["networks"])} networks · accepting syslog from {", ".join(config["senders"])}', flush=True)
