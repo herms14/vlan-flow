@@ -124,3 +124,6 @@ The dashboard uses a small read-only JSON API you can also script against:
 | `GET /api/config` | Networks, labels and display settings (no senders or host rules) |
 | `GET /api/state?minutes=60` | Health counters, per-path totals, the latest 2,000 events and the activity feed |
 | `GET /api/trace?src=IP&dst=IP&port=N&proto=TCP&minutes=60` | Matching events and a verdict: `allow`, `deny`, `mixed` or `unknown` |
+
+`HEAD` works on every address and returns the same status and headers as `GET`, without a body. Uptime monitors
+should use `/healthz`, and the address they use must be in `allowed_hosts`.
